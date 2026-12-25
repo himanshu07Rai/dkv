@@ -5,23 +5,23 @@ How this system answers each core requirement. Go stdlib only (no external deps)
 ## Package layout
 
 ```
-cmd/kvd/main.go          — flags, wiring, signal handling
-internal/kv/
-  store.go               — KVStore: Put/Get, recovery
-  memtable.go            — map[string]Entry guarded by sync.RWMutex
-  hlc.go                 — Hybrid Logical Clock (wall + logical + nodeID)
-  quorum.go              — coordinator: replicate, read, read-repair
-  transport.go           — TCP server + client, length-prefixed gob frames
-  wal.go                 — append-only log, CRC32 per record, fsync
-  snapshot.go            — snapshot writer/reader, scheduler
-  anti_entropy.go        — Merkle tree exchange, repair
+cmd/kvd/main.go            — flags, wiring, signal handling
+cmd/kvctl/main.go          — CLI client: put/get over TCP
+internal/hlc/hlc.go        — Hybrid Logical Clock (wall + logical + nodeID)
+internal/wal/wal.go        — append-only log, CRC32 per record, fsync, truncate
+internal/store/store.go    — Store: Apply/Put/Get, LWW recovery
+internal/store/snapshot.go — snapshot writer/reader, pruning
+internal/protocol/message.go — wire Message types
+internal/transport/transport.go — TCP server + client, length-prefixed gob frames
+internal/cluster/node.go   — coordinator: replicate, read, read-repair
+internal/cluster/anti_entropy.go — bucket digest exchange, repair
 ```
 
 ---
 
 ## 1. Basic Operations — `Get(key)` and `Put(key, value)`
 
-**File:** `internal/kv/store.go`
+**File:** `internal/store/store.go`
 
 ### Put(key, value)
 
@@ -71,7 +71,7 @@ HLC timestamps are compared with NodeID as tie-breaker so ordering is total.
 
 ## 2. Multi-Node — 3 servers, each running the same binary
 
-**Files:** `internal/kv/store.go`, `internal/kv/quorum.go`, `internal/kv/transport.go`
+**Files:** `internal/store/store.go`, `internal/cluster/node.go`, `internal/transport/transport.go`
 
 Every node runs an identical `KVStore`. There is no primary/secondary
 distinction: any node is the coordinator for requests from its own clients and
@@ -101,6 +101,7 @@ type Message struct {
 | `READ_REQUEST` | coordinator → peer | "What is your value for this key?" |
 | `READ_RESPONSE` | peer → coordinator | "Entry + HLC, or not found" |
 | `ANTI_ENTROPY` | any → any | Merkle node hash exchange for repair |
+| `PUT` / `GET` | kvctl → node | client write / read, same TCP port |
 
 Peers apply `REPLICATE` with LWW (ignore if their HLC is newer), so retries are
 idempotent by construction.
@@ -134,7 +135,7 @@ on its own and rejects writes with `ErrQuorum`.
 
 ### Node crash — data is not lost
 
-**File:** `internal/kv/wal.go`
+**File:** `internal/wal/wal.go`
 
 Every write goes to the WAL on disk *before* the MemTable is updated:
 
@@ -163,8 +164,8 @@ func (s *KVStore) recover() error {
 
 Each WAL record carries a CRC32. On replay, a trailing record with a bad CRC or
 short read is a torn write from a crash — it is truncated and replay stops
-there; the last clean entry survives. WAL segments and snapshot renames fsync
-their parent directory.
+there; the last clean entry survives. WAL rewrites and snapshot renames fsync
+their parent directory (best effort — macOS can reject directory fsync).
 
 ### Node temporarily unreachable — system still works
 
@@ -187,7 +188,7 @@ Node 2 comes back online after outage
          a node holding the newer value pushes it to the peer
 ```
 
-**File:** `internal/kv/anti_entropy.go`
+**File:** `internal/cluster/anti_entropy.go`
 
 ### Data survives restarts — persistence
 
@@ -204,7 +205,7 @@ Recovery sequence on every startup (`store.go` → `recover()`):
 
 ## 4. Backup — consistent snapshots while writes continue
 
-**Files:** `internal/kv/snapshot.go`, `internal/kv/store.go`, `internal/kv/wal.go`
+**Files:** `internal/store/snapshot.go`, `internal/store/store.go`, `internal/wal/wal.go`
 
 ### The challenge
 
@@ -214,13 +215,20 @@ would produce a mix of states from different times.
 ### How it is solved: copy under lock, serialize outside lock
 
 ```go
-func (s *KVStore) CreateSnapshot() error {
-    lsn := s.wal.CurrentLSN()
-    entries := s.memtable.snapshotCopy() // RLock: shallow-copy map, O(n) RAM, brief pause
-    // writes may now continue; they get LSN > lsn
-    meta := s.snapshots.write(entries, lsn, s.hlc.Now()) // tmp file → fsync → rename → fsync dir
-    s.wal.PurgeSegments(meta.LSN)        // only after snapshot is durable
-    return nil
+func (s *Store) CreateSnapshot() error {
+    s.mu.Lock()
+    lsn := s.wal.LSN()
+    ts := s.clock.Now()
+    entries := make(map[string]Entry, len(s.data))
+    for k, e := range s.data {
+        entries[k] = e
+    }
+    s.mu.Unlock() // freeze point taken; writes continue at LSN > lsn
+
+    if err := s.snaps.Write(lsn, ts, entries); err != nil { // tmp → fsync → rename
+        return err
+    }
+    return s.wal.TruncateBefore(lsn) // only after the snapshot is durable
 }
 ```
 
@@ -259,9 +267,10 @@ previous snapshot as latest and the CRC footer rejects any corrupt file.
 
 ### WAL retention after snapshot
 
-After the snapshot rename succeeds, WAL segments whose highest LSN is below the
-snapshot LSN are deleted. A segment straddling the snapshot LSN is kept until
-the next snapshot. Only newer segments remain on disk.
+After the snapshot is durable, `wal.TruncateBefore(lsn)` atomically rewrites
+`wal.log`, keeping only records with LSN > snapshot LSN. On restart the WAL
+opens with the snapshot LSN as its base, so new records never reuse an LSN the
+snapshot already covers.
 
 ### Automatic backups
 
