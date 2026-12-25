@@ -95,6 +95,10 @@ func (n *Node) Handle(m protocol.Message) protocol.Message {
 		return n.handleReplicate(m)
 	case protocol.TypeReadRequest:
 		return n.handleReadRequest(m)
+	case protocol.TypeDigest:
+		return n.handleDigest(m)
+	case protocol.TypeSync:
+		return n.handleSync(m)
 	default:
 		return protocol.Message{OK: false, Err: "unknown message type", From: n.ID}
 	}
