@@ -1,0 +1,233 @@
+// Package cluster wires a store into a quorum-replicated node.
+package cluster
+
+import (
+	"errors"
+	"net"
+	"sync"
+
+	"dkv/internal/hlc"
+	"dkv/internal/protocol"
+	"dkv/internal/store"
+	"dkv/internal/transport"
+)
+
+// ErrQuorum is returned when a write cannot reach W nodes or a read cannot
+// collect R answers.
+var ErrQuorum = errors.New("quorum not reached")
+
+// Peer is another node in the cluster.
+type Peer struct {
+	ID   uint16
+	Addr string
+}
+
+// Node is one replica: it owns a Store, answers client and peer messages, and
+// coordinates quorum reads/writes for clients that talk to it.
+type Node struct {
+	ID    uint16
+	N     int
+	W     int
+	R     int
+	store *store.Store
+	clock *hlc.Clock
+	peers []Peer
+	srv   *transport.Server
+	stop  chan struct{}
+	wg    sync.WaitGroup
+}
+
+// New opens the node's store in dir, takes an already-bound listener as its
+// own address, and prepares the server. Call Serve to start handling messages.
+func New(id uint16, ln net.Listener, peers []Peer, dir string) (*Node, error) {
+	clock := hlc.New(id)
+	st, err := store.Open(dir, clock)
+	if err != nil {
+		return nil, err
+	}
+	n := &Node{
+		ID:    id,
+		N:     1 + len(peers),
+		store: st,
+		clock: clock,
+		peers: peers,
+		stop:  make(chan struct{}),
+	}
+	n.W = n.N/2 + 1
+	n.R = n.N/2 + 1
+	n.srv = transport.NewServer(ln, n.Handle)
+	return n, nil
+}
+
+// Addr is the node's listening address.
+func (n *Node) Addr() string { return n.srv.Addr() }
+
+// Serve starts accepting connections in the background.
+func (n *Node) Serve() { go n.srv.Serve() }
+
+// Close stops serving, stops background work, and closes the store.
+func (n *Node) Close() error {
+	select {
+	case <-n.stop:
+	default:
+		close(n.stop)
+	}
+	n.wg.Wait()
+	err := n.srv.Close()
+	cerr := n.store.Close()
+	if err != nil {
+		return err
+	}
+	return cerr
+}
+
+// CreateSnapshot takes a snapshot through the node's store.
+func (n *Node) CreateSnapshot() error { return n.store.CreateSnapshot() }
+
+// Handle dispatches one message and returns the response.
+func (n *Node) Handle(m protocol.Message) protocol.Message {
+	switch m.Type {
+	case protocol.TypePut:
+		return n.handlePut(m)
+	case protocol.TypeGet:
+		return n.handleGet(m)
+	case protocol.TypeReplicate:
+		return n.handleReplicate(m)
+	case protocol.TypeReadRequest:
+		return n.handleReadRequest(m)
+	default:
+		return protocol.Message{OK: false, Err: "unknown message type", From: n.ID}
+	}
+}
+
+// Put sends a client write to this node and waits for quorum.
+func (n *Node) Put(key string, value []byte) error {
+	resp := n.Handle(protocol.Message{Type: protocol.TypePut, Key: key, Value: value})
+	if !resp.OK {
+		if resp.Err == ErrQuorum.Error() {
+			return ErrQuorum
+		}
+		return errors.New(resp.Err)
+	}
+	return nil
+}
+
+// Get sends a client read to this node.
+func (n *Node) Get(key string) ([]byte, bool, error) {
+	resp := n.Handle(protocol.Message{Type: protocol.TypeGet, Key: key})
+	if !resp.OK {
+		if resp.Err == ErrQuorum.Error() {
+			return nil, false, ErrQuorum
+		}
+		return nil, false, errors.New(resp.Err)
+	}
+	return resp.Value, resp.Found, nil
+}
+
+func (n *Node) handlePut(m protocol.Message) protocol.Message {
+	ts := n.clock.Now()
+	lsn, _, err := n.store.Apply(ts, m.Key, m.Value)
+	if err != nil {
+		return protocol.Message{OK: false, Err: err.Error(), From: n.ID}
+	}
+	rep := protocol.Message{Type: protocol.TypeReplicate, Key: m.Key, Value: m.Value, HLC: ts, LSN: lsn, From: n.ID}
+	if !n.replicate(rep) {
+		return protocol.Message{OK: false, Err: ErrQuorum.Error(), HLC: ts, LSN: lsn, From: n.ID}
+	}
+	return protocol.Message{OK: true, HLC: ts, LSN: lsn, From: n.ID}
+}
+
+// replicate sends m to every peer in parallel and reports whether self plus
+// peer ACKs reach W.
+func (n *Node) replicate(m protocol.Message) bool {
+	acks := 1 // self already applied the write
+	if acks >= n.W {
+		return true
+	}
+	results := make(chan bool, len(n.peers))
+	for _, p := range n.peers {
+		go func(addr string) {
+			resp, err := transport.Send(addr, m)
+			results <- err == nil && resp.OK
+		}(p.Addr)
+	}
+	for i := 0; i < len(n.peers); i++ {
+		if <-results {
+			acks++
+			if acks >= n.W {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type peerRead struct {
+	answered bool
+	found    bool
+	entry    store.Entry
+}
+
+func (n *Node) handleGet(m protocol.Message) protocol.Message {
+	local, ok := n.store.Get(m.Key)
+	bestFound := ok
+	best := local
+	responses := 1 // local answer counts toward R
+	ch := make(chan peerRead, len(n.peers))
+	for _, p := range n.peers {
+		go func(addr string) {
+			resp, err := transport.Send(addr, protocol.Message{Type: protocol.TypeReadRequest, Key: m.Key, From: n.ID})
+			if err != nil || !resp.OK {
+				ch <- peerRead{}
+				return
+			}
+			ch <- peerRead{answered: true, found: resp.Found, entry: store.Entry{Value: resp.Value, HLC: resp.HLC}}
+		}(p.Addr)
+	}
+	for i := 0; i < len(n.peers); i++ {
+		pr := <-ch
+		if pr.answered {
+			responses++
+			if pr.found && (!bestFound || best.HLC.Less(pr.entry.HLC)) {
+				bestFound = true
+				best = pr.entry
+			}
+		}
+		if responses >= n.R {
+			break
+		}
+	}
+	if responses < n.R {
+		return protocol.Message{OK: false, Err: ErrQuorum.Error(), From: n.ID}
+	}
+	if !bestFound {
+		return protocol.Message{OK: true, Found: false, From: n.ID}
+	}
+	// Read repair: if local is missing or older than the winner, write the
+	// winner back through the normal durable path in the background.
+	if !ok || local.HLC.Less(best.HLC) {
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			_, _, _ = n.store.Apply(best.HLC, m.Key, best.Value)
+		}()
+	}
+	return protocol.Message{OK: true, Found: true, Value: best.Value, HLC: best.HLC, From: n.ID}
+}
+
+func (n *Node) handleReplicate(m protocol.Message) protocol.Message {
+	n.clock.Observe(m.HLC)
+	lsn, _, err := n.store.Apply(m.HLC, m.Key, m.Value)
+	if err != nil {
+		return protocol.Message{OK: false, Err: err.Error(), From: n.ID}
+	}
+	return protocol.Message{OK: true, LSN: lsn, From: n.ID}
+}
+
+func (n *Node) handleReadRequest(m protocol.Message) protocol.Message {
+	e, ok := n.store.Get(m.Key)
+	if !ok {
+		return protocol.Message{OK: true, Found: false, From: n.ID}
+	}
+	return protocol.Message{OK: true, Found: true, Value: e.Value, HLC: e.HLC, From: n.ID}
+}
