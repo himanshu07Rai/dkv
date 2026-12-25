@@ -23,20 +23,37 @@ type Store struct {
 	mu    sync.Mutex
 	data  map[string]Entry
 	wal   *wal.WAL
+	snaps *SnapshotManager
 	clock *hlc.Clock
 }
 
-// Open recovers the store in dir from its WAL.
+// Open recovers the store in dir: the latest snapshot first, then WAL records
+// written after the snapshot LSN.
 func Open(dir string, clock *hlc.Clock) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	w, records, err := wal.Open(filepath.Join(dir, "wal.log"), 0)
+	s := &Store{data: make(map[string]Entry), snaps: NewSnapshotManager(dir, 5), clock: clock}
+	snap, err := s.snaps.LoadLatest()
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{data: make(map[string]Entry), wal: w, clock: clock}
+	var after uint64
+	if snap != nil {
+		for k, e := range snap.Entries {
+			s.data[k] = e
+		}
+		after = snap.LSN
+	}
+	w, records, err := wal.Open(filepath.Join(dir, "wal.log"), after)
+	if err != nil {
+		return nil, err
+	}
+	s.wal = w
 	for _, r := range records {
+		if r.LSN <= after {
+			continue
+		}
 		s.applyLWW(r.Key, r.Value, r.HLC)
 	}
 	return s, nil
@@ -79,6 +96,35 @@ func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.wal.Close()
+}
+
+// CreateSnapshot copies the map under the store lock (the freeze point), then
+// writes the file outside the lock and trims WAL records the snapshot covers.
+func (s *Store) CreateSnapshot() error {
+	s.mu.Lock()
+	lsn := s.wal.LSN()
+	ts := s.clock.Now()
+	entries := make(map[string]Entry, len(s.data))
+	for k, e := range s.data {
+		entries[k] = e
+	}
+	s.mu.Unlock()
+
+	if err := s.snaps.Write(lsn, ts, entries); err != nil {
+		return err
+	}
+	return s.wal.TruncateBefore(lsn)
+}
+
+// Entries returns a copy of the whole key space (used for digests).
+func (s *Store) Entries() map[string]Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]Entry, len(s.data))
+	for k, e := range s.data {
+		out[k] = e
+	}
+	return out
 }
 
 func (s *Store) applyLWW(key string, value []byte, ts hlc.Timestamp) {
