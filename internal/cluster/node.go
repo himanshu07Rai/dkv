@@ -4,6 +4,7 @@ package cluster
 import (
 	"errors"
 	"net"
+	"net/http"
 	"sync"
 
 	"dkv/internal/hlc"
@@ -25,16 +26,18 @@ type Peer struct {
 // Node is one replica: it owns a Store, answers client and peer messages, and
 // coordinates quorum reads/writes for clients that talk to it.
 type Node struct {
-	ID    uint16
-	N     int
-	W     int
-	R     int
-	store *store.Store
-	clock *hlc.Clock
-	peers []Peer
-	srv   *transport.Server
-	stop  chan struct{}
-	wg    sync.WaitGroup
+	ID      uint16
+	N       int
+	W       int
+	R       int
+	store   *store.Store
+	clock   *hlc.Clock
+	peers   []Peer
+	srv     *transport.Server
+	httpSrv *http.Server
+	stats   stats
+	stop    chan struct{}
+	wg      sync.WaitGroup
 }
 
 // New opens the node's store in dir, takes an already-bound listener as its
@@ -73,6 +76,9 @@ func (n *Node) Close() error {
 		close(n.stop)
 	}
 	n.wg.Wait()
+	if n.httpSrv != nil {
+		_ = n.httpSrv.Close()
+	}
 	err := n.srv.Close()
 	cerr := n.store.Close()
 	if err != nil {
@@ -163,6 +169,7 @@ func (n *Node) GetLevel(key string, c protocol.Consistency) ([]byte, bool, error
 }
 
 func (n *Node) handlePut(m protocol.Message) protocol.Message {
+	n.stats.puts.Add(1)
 	deleted := m.Deleted || m.Type == protocol.TypeDelete
 	ts := n.clock.Now()
 	var (
@@ -179,6 +186,7 @@ func (n *Node) handlePut(m protocol.Message) protocol.Message {
 	}
 	rep := protocol.Message{Type: protocol.TypeReplicate, Key: m.Key, Value: m.Value, HLC: ts, LSN: lsn, Deleted: deleted, From: n.ID}
 	if !n.replicate(rep, quorumSize(m.Consistency, n.N)) {
+		n.stats.quorumErrs.Add(1)
 		return protocol.Message{OK: false, Err: ErrQuorum.Error(), HLC: ts, LSN: lsn, From: n.ID}
 	}
 	return protocol.Message{OK: true, HLC: ts, LSN: lsn, From: n.ID}
@@ -216,6 +224,7 @@ type peerRead struct {
 }
 
 func (n *Node) handleGet(m protocol.Message) protocol.Message {
+	n.stats.gets.Add(1)
 	local, ok := n.store.Get(m.Key)
 	bestFound := ok
 	best := local
@@ -252,6 +261,7 @@ func (n *Node) handleGet(m protocol.Message) protocol.Message {
 		}
 	}
 	if responses < r {
+		n.stats.quorumErrs.Add(1)
 		return protocol.Message{OK: false, Err: ErrQuorum.Error(), From: n.ID}
 	}
 	if !bestFound {
@@ -260,6 +270,7 @@ func (n *Node) handleGet(m protocol.Message) protocol.Message {
 	// Read repair: if local is missing or older than the winner, write the
 	// winner back through the normal durable path in the background.
 	if !ok || local.HLC.Less(best.HLC) {
+		n.stats.readRepairs.Add(1)
 		n.wg.Add(1)
 		go func() {
 			defer n.wg.Done()

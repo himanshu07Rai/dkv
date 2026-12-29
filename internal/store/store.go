@@ -146,6 +146,16 @@ func (s *Store) Entries() map[string]Entry {
 	return out
 }
 
+// LSN returns the WAL's current LSN.
+func (s *Store) LSN() uint64 { return s.wal.LSN() }
+
+// KeyCount returns the number of entries in memory, tombstones included.
+func (s *Store) KeyCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data)
+}
+
 func (s *Store) applyLWW(key string, value []byte, ts hlc.Timestamp, deleted bool) {
 	if cur, ok := s.data[key]; ok && !cur.HLC.Less(ts) {
 		return

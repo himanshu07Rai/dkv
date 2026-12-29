@@ -113,14 +113,20 @@ func (n *Node) SyncPeer(p Peer) error {
 	}
 	for _, kv := range resp.KVs {
 		n.clock.Observe(kv.HLC)
+		var (
+			applied bool
+			err     error
+		)
 		if kv.Deleted {
-			if _, _, err := n.store.ApplyTombstone(kv.HLC, kv.Key); err != nil {
-				return err
-			}
+			_, applied, err = n.store.ApplyTombstone(kv.HLC, kv.Key)
 		} else {
-			if _, _, err := n.store.Apply(kv.HLC, kv.Key, kv.Value); err != nil {
-				return err
-			}
+			_, applied, err = n.store.Apply(kv.HLC, kv.Key, kv.Value)
+		}
+		if err != nil {
+			return err
+		}
+		if applied {
+			n.stats.aeRepairs.Add(1)
 		}
 	}
 	return nil
@@ -148,14 +154,20 @@ func (n *Node) handleSync(m protocol.Message) protocol.Message {
 	}
 	for _, kv := range m.KVs {
 		n.clock.Observe(kv.HLC)
-		var err error
+		var (
+			applied bool
+			err     error
+		)
 		if kv.Deleted {
-			_, _, err = n.store.ApplyTombstone(kv.HLC, kv.Key)
+			_, applied, err = n.store.ApplyTombstone(kv.HLC, kv.Key)
 		} else {
-			_, _, err = n.store.Apply(kv.HLC, kv.Key, kv.Value)
+			_, applied, err = n.store.Apply(kv.HLC, kv.Key, kv.Value)
 		}
 		if err != nil {
 			return protocol.Message{OK: false, Err: err.Error(), From: n.ID}
+		}
+		if applied {
+			n.stats.aeRepairs.Add(1)
 		}
 		diff[bucketOf(kv.Key)] = true
 	}

@@ -22,6 +22,7 @@ func main() {
 	data := flag.String("data", "./data", "data directory")
 	snapInterval := flag.Duration("snapshot-interval", time.Hour, "snapshot interval")
 	aeInterval := flag.Duration("anti-entropy-interval", 30*time.Second, "anti-entropy interval")
+	httpAddr := flag.String("http-addr", "", "optional HTTP status/metrics listen address, e.g. 127.0.0.1:18081")
 	flag.Parse()
 
 	if *id == 0 || *id > 65535 {
@@ -44,6 +45,13 @@ func main() {
 	}
 	node.Serve()
 	node.RunAntiEntropy(*aeInterval)
+	if *httpAddr != "" {
+		got, err := node.StartHTTP(*httpAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("http status on http://%s/status", got)
+	}
 	go func() {
 		t := time.NewTicker(*snapInterval)
 		defer t.Stop()
