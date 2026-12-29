@@ -11,9 +11,9 @@ A 3-node, quorum-replicated, crash-safe key-value store in Go.
 | `internal/store` | `map[string]Entry` + WAL + snapshots; LWW `Apply`; snapshot freeze point |
 | `internal/protocol` | Wire `Message` types |
 | `internal/transport` | TCP with 4-byte length prefix + gob, dial/RPC deadlines, 16 MiB cap |
-| `internal/cluster` | Quorum Put/Get, read repair, 256-bucket anti-entropy |
+| `internal/cluster` | Quorum Put/Get/Delete, consistency levels, read repair, 256-bucket anti-entropy, HTTP status/metrics |
 | `cmd/kvd` | Node daemon: `-id`, `-peers`, `-data`, tickers, SIGINT |
-| `cmd/kvctl` | Client: `kvctl -addr host:port put|get` |
+| `cmd/kvctl` | Client: `kvctl -addr host:port [-consistency one|quorum|all] put|get|delete` |
 
 ## Run a single node
 
@@ -21,6 +21,10 @@ A 3-node, quorum-replicated, crash-safe key-value store in Go.
     ./bin/kvd -id 1 -peers 1=127.0.0.1:17001 &
     ./bin/kvctl -addr 127.0.0.1:17001 put foo bar
     ./bin/kvctl -addr 127.0.0.1:17001 get foo
+    ./bin/kvctl -addr 127.0.0.1:17001 -consistency one get foo   # one|quorum|all for put/get/delete
+    ./bin/kvctl -addr 127.0.0.1:17001 delete foo
+    # optional HTTP status/metrics: add -http-addr 127.0.0.1:18081 to kvd
+    # curl -s http://127.0.0.1:18081/status ; curl -s http://127.0.0.1:18081/metrics
 
 ## 3-node crash + anti-entropy
 

@@ -101,7 +101,8 @@ ExecStart=/opt/dkv/kvd \
   -peers ${PEERS} \
   -data /var/lib/dkv/n%i \
   -snapshot-interval 1h \
-  -anti-entropy-interval 30s
+  -anti-entropy-interval 30s \
+  -http-addr 127.0.0.1:1808%i
 Restart=on-failure
 RestartSec=1
 LimitNOFILE=65536
@@ -166,6 +167,17 @@ ssh root@VPS_PUBLIC_IP 'sudo systemctl start kvd@2'
 ssh root@VPS_PUBLIC_IP 'sudo systemctl restart kvd@1 kvd@2 kvd@3'
 ./bin/kvctl -addr 100.101.102.103:7001 get foo         # baz
 ```
+
+## 5.1 Observability (optional)
+
+Add one HTTP port per node when starting them (loopback on the VPS, or the
+Tailscale IP if you want to poll from your laptop and widen the ACL to 18081-18083):
+
+    -http-addr 127.0.0.1:18081   # node 1; 18082 / 18083 for nodes 2 / 3
+
+    curl -s http://127.0.0.1:18081/healthz   # ok
+    curl -s http://127.0.0.1:18081/status    # JSON: node_id, n, w, r, lsn, keys
+    curl -s http://127.0.0.1:18081/metrics   # Prometheus text
 
 ## 6. Optional: Docker on the same VPS
 
@@ -258,5 +270,6 @@ too because the other two processes are alive.
   (no Funnel, no public `-peers` addresses).
 - N is fixed at 3 (odd, W=R=2); changing membership means editing `PEERS` and restarting
   all three.
-- Whole data set must fit in RAM (no compaction/eviction); there are no deletes.
+- Whole data set must fit in RAM (no compaction/eviction); deletes are tombstones that
+  are never garbage-collected.
 - All three nodes share the VPS's CPU/RAM/disk (three fsync-heavy writes per Put).

@@ -7,7 +7,8 @@ limit is. Ordered from core to supporting.
 
 | Concept | Where | How it is used here | Limit / trade-off |
 |---|---|---|---|
-| **Quorum consensus (N, R, W)** | `internal/cluster/node.go` (`New`, `replicate`, `handleGet`) | N = 1 + len(peers) = 3; W = R = N/2 + 1 = 2. Write needs self + 1 peer ACK; read needs self + 1 peer answer. | Quorums are fixed, not per-request tunable. |
+| **Quorum consensus (N, R, W)** | `internal/cluster/node.go` (`New`, `replicate`, `handleGet`) | N = 1 + len(peers) = 3; W = R = N/2 + 1 = 2. Write needs self + 1 peer ACK; read needs self + 1 peer answer. | Defaults are N/2+1; per-request `Consistency` can lower or raise them (next row). |
+| **Tunable quorum consistency** | `protocol.Message.Consistency`, `cluster.quorumSize` | Per-request `ONE` / `QUORUM` / `ALL` chooses how many nodes a read or write touches. | ONE can be stale; ALL fails if any peer is down. |
 | **Quorum intersection (R + W > N)** | `node.go` | 2 + 2 > 3 guarantees any read set of 2 intersects any write set of 2, so a read observes the latest completed quorum write. | Recency for *completed* quorum writes only, not strict linearizability. |
 | **Majority / odd N (split-brain bound)** | `New` (W = N/2+1) | Only one majority exists among 3 nodes; an isolated node cannot reach W=2 and returns `ErrQuorum`. | N fixed at 3; changing membership means editing `-peers` and restarting. |
 | **Coordinator pattern** | `handlePut`, `handleGet` | The node the client talks to coordinates: applies locally, fans out to peers, counts self toward W/R. Any node can be coordinator (symmetric, no leader). | No leader election, no primary. |
@@ -21,6 +22,7 @@ limit is. Ordered from core to supporting.
 | Concept | Where | How it is used here | Limit / trade-off |
 |---|---|---|---|
 | **Last-Writer-Wins (LWW) register** | `store.Apply`, `store.applyLWW` | New value wins iff its `(Wall, Logical, NodeID)` timestamp is strictly greater; older/equal writes are ignored before touching disk. | Concurrent writes: one silently wins, the other is lost. |
+| **Tombstones (delete markers)** | `store.Entry.Deleted`, `wal.Record.Deleted`, `snapshot` v2 flag, `KV.Deleted` | Delete = LWW write of a `Deleted` entry with its own HLC, propagated by replication, snapshots, read repair and anti-entropy; clients see "not found". | Tombstones are never garbage-collected. |
 | **Hybrid Logical Clock (HLC)** | `internal/hlc/hlc.go` (`Now`, `Observe`) | `Timestamp{Wall, Logical, NodeID}`: physical nanoseconds + logical counter when time stalls + node ID tiebreaker → unique total order. | Relies on wall clock for meaning; skew shifts which write wins. |
 | **Physical clock vs logical clock** | `hlc.Clock` | `Wall` from `time.Now().UnixNano()`; `Logical` counter preserves monotonicity across stalls/regressions; `Observe` advances the clock past remote timestamps. | No PT/clock-drift correction or NTP checks. |
 | **Deterministic tie-breaking (node ID)** | `hlc.Timestamp.Less` | `(Wall, Logical)` collisions across nodes resolved by `NodeID`, so LWW ordering is total and convergence is deterministic. | — |
@@ -56,6 +58,7 @@ limit is. Ordered from core to supporting.
 | **Merkle tree / hash digest reconciliation** | `bucketHashes`, `handleDigest`, `handleSync` | Simplified Merkle digest: 256 fixed buckets by `fnv32a(key) % 256`; each bucket hash is truncated SHA-256 over sorted `(key, HLC, sha256(value))`; compare digests → sync only differing buckets. | Fixed 256 buckets, not adaptive tree; data transfer limited to differing buckets. |
 | **State-based reconciliation (LWW merge, bidirectional)** | `SyncPeer`, `handleSync` | Both sides exchange entries for differing buckets and merge by LWW, so newer values push and missing keys pull. | Bursty WAL fsyncs on large divergence; no rate limiting. |
 | **Backup vs replication distinction** | `store/snapshot.go`, `DEPLOY.md` | Replication covers process failure in-cluster; snapshots copied off-host are the only DR for VPS/disk loss. | No off-host backup automation; single-VPS deployment is a single failure domain. |
+| **Observability (health, status, metrics)** | `cluster/http.go`, `Node.StartHTTP`, `-http-addr` | Read-only HTTP `/healthz`, `/status` JSON and `/metrics` Prometheus text from atomic counters and store gauges. | Unauthenticated — bind loopback/Tailscale only, off by default. |
 
 ## What is deliberately NOT used (and why)
 
@@ -66,7 +69,7 @@ limit is. Ordered from core to supporting.
 | Vector clocks / Dynamo siblings | Simpler LWW discards concurrent versions instead of surfacing them; no client-side conflict merge. |
 | Gossip membership / failure detector | Static `-peers` list; a down node is a per-RPC timeout. |
 | Sharding / consistent hashing | Full replication is the chosen trade-off for N=3. |
-| Deletes / tombstones / LSM compaction | Insert/update only; no tombstones, map lives in RAM. |
+| Tombstone GC / LSM compaction | Deletes are LWW tombstones kept forever; no compaction, map lives in RAM. |
 | Transactions / atomic multi-key ops / MVCC | Single-key point reads and writes only. |
 | Strict linearizability / serializability | LWW + early-return read quorum gives recency of completed writes, not a linearizable history. |
 | TLS / authentication / authorization | Out of scope in-app; deployment relies on Tailscale (WireGuard) + tailnet ACLs and never binding public interfaces. |

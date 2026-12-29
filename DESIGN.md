@@ -15,6 +15,7 @@ internal/protocol/message.go — wire Message types
 internal/transport/transport.go — TCP server + client, length-prefixed gob frames
 internal/cluster/node.go   — coordinator: replicate, read, read-repair
 internal/cluster/anti_entropy.go — bucket digest exchange, repair
+internal/cluster/http.go   — /healthz, /status, /metrics (optional -http-addr)
 ```
 
 ---
@@ -60,6 +61,11 @@ Get("foo")
 
 If fewer than R responses arrive, return `ErrReadQuorum`.
 
+Per-request consistency (`Message.Consistency`): `ONE` (local node only, strongest
+availability, may be stale), `QUORUM` (default, `N/2+1`, preserves R+W>N), `ALL`
+(every node; fails with `ErrQuorum` if any peer is down). `cluster.quorumSize`
+resolves W and R from this field.
+
 **Consistency statement:** R + W > N means the read quorum overlaps the write
 quorum of any *completed* write, so `Get` observes the most recently completed
 quorum write — provided replication is synchronous and clocks are well-behaved.
@@ -102,6 +108,7 @@ type Message struct {
 | `READ_RESPONSE` | peer → coordinator | "Entry + HLC, or not found" |
 | `ANTI_ENTROPY` | any → any | Merkle node hash exchange for repair |
 | `PUT` / `GET` | kvctl → node | client write / read, same TCP port |
+| `DELETE` | kvctl → node | tombstone write: LWW delete, same quorum path as PUT |
 
 Peers apply `REPLICATE` with LWW (ignore if their HLC is newer), so retries are
 idempotent by construction.
@@ -257,7 +264,7 @@ Recovery:
 ```
 Header  [44 bytes]: magic(4) + version(4) + lsn(8) + hlc(16: wall8+logical4+node2+pad2)
                     + entry_count(8) + reserved(4)
-Entries [variable]: key_len(4) + key + val_len(4) + value + hlc(16)
+Entries [variable]: key_len(4) + key + val_len(4) + value + hlc(16) + deleted(1)  (v2)
 Footer  [4 bytes]:  CRC32 over header + all entries (IEEE)
 ```
 
@@ -292,9 +299,11 @@ upload) would be needed to survive disk loss; out of scope for now.
   group commit (batch concurrent appends into one fsync) is the extension point.
 - Timeouts: dial 1s, RPC 2s, anti-entropy 30s, snapshot 1h.
 - Deterministic LWW key: `(HLC.Wall, HLC.Logical, NodeID)` — never equal.
+- Optional read-only HTTP admin (`-http-addr`, off by default): `/healthz`,
+  `/status` (JSON), `/metrics` (Prometheus text counters + gauges).
 
-**Non-goals:** sharding, delete/tombstones & compaction (keys are insert/update
-only), range queries, auth/TLS, very large values.
+**Non-goals:** sharding, tombstone GC & compaction (deletes are tombstones kept
+forever), range queries, auth/TLS, very large values.
 
 **Testing:** `go test -race ./...` plus fault injection — `kill -9` mid-write
 (WAL replay), truncated/corrupt WAL tail, corrupted snapshot CRC, stop-1-of-3
