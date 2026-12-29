@@ -114,3 +114,26 @@ func TestTruncateBeforeKeepsNewerRecords(t *testing.T) {
 		t.Fatalf("append after truncate: lsn=%d err=%v", lsn, err)
 	}
 }
+
+func TestTombstoneRecordRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, _, err := Open(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := hlc.Timestamp{Wall: 10, NodeID: 1}
+	if _, err := w.AppendRecord("k", nil, ts, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, recs, err := Open(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if len(recs) != 1 || !recs[0].Deleted || recs[0].Key != "k" {
+		t.Fatalf("records = %+v, want one deleted record", recs)
+	}
+}

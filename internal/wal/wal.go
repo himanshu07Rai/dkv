@@ -26,10 +26,11 @@ const (
 
 // Record is one durable write. LSN is assigned monotonically by the WAL.
 type Record struct {
-	LSN   uint64
-	Key   string
-	Value []byte
-	HLC   hlc.Timestamp
+	LSN     uint64
+	Key     string
+	Value   []byte
+	HLC     hlc.Timestamp
+	Deleted bool
 }
 
 // WAL is an append-only log file.
@@ -71,9 +72,14 @@ func Open(path string, baseLSN uint64) (*WAL, []Record, error) {
 
 // Append writes one record, fsyncs the file, and returns its LSN.
 func (w *WAL) Append(key string, value []byte, ts hlc.Timestamp) (uint64, error) {
+	return w.AppendRecord(key, value, ts, false)
+}
+
+// AppendRecord writes one record with an explicit tombstone flag.
+func (w *WAL) AppendRecord(key string, value []byte, ts hlc.Timestamp, deleted bool) (uint64, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	rec := Record{LSN: w.lsn + 1, Key: key, Value: value, HLC: ts}
+	rec := Record{LSN: w.lsn + 1, Key: key, Value: value, HLC: ts, Deleted: deleted}
 	body, err := encode(rec)
 	if err != nil {
 		return 0, err

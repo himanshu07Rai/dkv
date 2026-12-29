@@ -17,7 +17,7 @@ import (
 
 const (
 	snapMagic   = "DKV1"
-	snapVersion = uint32(1)
+	snapVersion = uint32(2) // v2 adds a 1-byte Deleted flag per entry
 	snapHeader  = 44
 	snapFooter  = 4
 )
@@ -72,6 +72,11 @@ func (m *SnapshotManager) Write(lsn uint64, ts hlc.Timestamp, entries map[string
 		var hb [16]byte
 		putHLC(hb[:], e.HLC)
 		buf.Write(hb[:])
+		if e.Deleted {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
 	}
 	var fb [4]byte
 	binary.BigEndian.PutUint32(fb[:], crc32.ChecksumIEEE(buf.Bytes()))
@@ -186,7 +191,11 @@ func readSnapshot(path string) (*Snapshot, error) {
 		if _, err := io.ReadFull(r, hb[:]); err != nil {
 			return nil, err
 		}
-		snap.Entries[string(k)] = Entry{Value: v, HLC: getHLC(hb[:])}
+		flag, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		snap.Entries[string(k)] = Entry{Value: v, HLC: getHLC(hb[:]), Deleted: flag == 1}
 	}
 	if r.Len() != 0 {
 		return nil, errors.New("trailing bytes in snapshot")

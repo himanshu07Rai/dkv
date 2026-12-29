@@ -99,7 +99,7 @@ func quorumSize(c protocol.Consistency, n int) int {
 // Handle dispatches one message and returns the response.
 func (n *Node) Handle(m protocol.Message) protocol.Message {
 	switch m.Type {
-	case protocol.TypePut:
+	case protocol.TypePut, protocol.TypeDelete:
 		return n.handlePut(m)
 	case protocol.TypeGet:
 		return n.handleGet(m)
@@ -133,6 +133,18 @@ func (n *Node) PutLevel(key string, value []byte, c protocol.Consistency) error 
 	return nil
 }
 
+// DeleteLevel sends a client delete (tombstone) with an explicit consistency.
+func (n *Node) DeleteLevel(key string, c protocol.Consistency) error {
+	resp := n.Handle(protocol.Message{Type: protocol.TypeDelete, Key: key, Consistency: c})
+	if !resp.OK {
+		if resp.Err == ErrQuorum.Error() {
+			return ErrQuorum
+		}
+		return errors.New(resp.Err)
+	}
+	return nil
+}
+
 // Get sends a client read to this node with the default quorum.
 func (n *Node) Get(key string) ([]byte, bool, error) {
 	return n.GetLevel(key, protocol.ConsistencyDefault)
@@ -147,16 +159,25 @@ func (n *Node) GetLevel(key string, c protocol.Consistency) ([]byte, bool, error
 		}
 		return nil, false, errors.New(resp.Err)
 	}
-	return resp.Value, resp.Found, nil
+	return resp.Value, resp.Found && !resp.Deleted, nil
 }
 
 func (n *Node) handlePut(m protocol.Message) protocol.Message {
+	deleted := m.Deleted || m.Type == protocol.TypeDelete
 	ts := n.clock.Now()
-	lsn, _, err := n.store.Apply(ts, m.Key, m.Value)
+	var (
+		lsn uint64
+		err error
+	)
+	if deleted {
+		lsn, _, err = n.store.ApplyTombstone(ts, m.Key)
+	} else {
+		lsn, _, err = n.store.Apply(ts, m.Key, m.Value)
+	}
 	if err != nil {
 		return protocol.Message{OK: false, Err: err.Error(), From: n.ID}
 	}
-	rep := protocol.Message{Type: protocol.TypeReplicate, Key: m.Key, Value: m.Value, HLC: ts, LSN: lsn, From: n.ID}
+	rep := protocol.Message{Type: protocol.TypeReplicate, Key: m.Key, Value: m.Value, HLC: ts, LSN: lsn, Deleted: deleted, From: n.ID}
 	if !n.replicate(rep, quorumSize(m.Consistency, n.N)) {
 		return protocol.Message{OK: false, Err: ErrQuorum.Error(), HLC: ts, LSN: lsn, From: n.ID}
 	}
@@ -204,7 +225,7 @@ func (n *Node) handleGet(m protocol.Message) protocol.Message {
 		if !bestFound {
 			return protocol.Message{OK: true, Found: false, From: n.ID}
 		}
-		return protocol.Message{OK: true, Found: true, Value: best.Value, HLC: best.HLC, From: n.ID}
+		return protocol.Message{OK: true, Found: true, Value: best.Value, HLC: best.HLC, Deleted: best.Deleted, From: n.ID}
 	}
 	ch := make(chan peerRead, len(n.peers))
 	for _, p := range n.peers {
@@ -214,7 +235,7 @@ func (n *Node) handleGet(m protocol.Message) protocol.Message {
 				ch <- peerRead{}
 				return
 			}
-			ch <- peerRead{answered: true, found: resp.Found, entry: store.Entry{Value: resp.Value, HLC: resp.HLC}}
+			ch <- peerRead{answered: true, found: resp.Found, entry: store.Entry{Value: resp.Value, HLC: resp.HLC, Deleted: resp.Deleted}}
 		}(p.Addr)
 	}
 	for i := 0; i < len(n.peers); i++ {
@@ -242,15 +263,27 @@ func (n *Node) handleGet(m protocol.Message) protocol.Message {
 		n.wg.Add(1)
 		go func() {
 			defer n.wg.Done()
-			_, _, _ = n.store.Apply(best.HLC, m.Key, best.Value)
+			if best.Deleted {
+				_, _, _ = n.store.ApplyTombstone(best.HLC, m.Key)
+			} else {
+				_, _, _ = n.store.Apply(best.HLC, m.Key, best.Value)
+			}
 		}()
 	}
-	return protocol.Message{OK: true, Found: true, Value: best.Value, HLC: best.HLC, From: n.ID}
+	return protocol.Message{OK: true, Found: true, Value: best.Value, HLC: best.HLC, Deleted: best.Deleted, From: n.ID}
 }
 
 func (n *Node) handleReplicate(m protocol.Message) protocol.Message {
 	n.clock.Observe(m.HLC)
-	lsn, _, err := n.store.Apply(m.HLC, m.Key, m.Value)
+	var (
+		lsn uint64
+		err error
+	)
+	if m.Deleted {
+		lsn, _, err = n.store.ApplyTombstone(m.HLC, m.Key)
+	} else {
+		lsn, _, err = n.store.Apply(m.HLC, m.Key, m.Value)
+	}
 	if err != nil {
 		return protocol.Message{OK: false, Err: err.Error(), From: n.ID}
 	}
@@ -262,5 +295,5 @@ func (n *Node) handleReadRequest(m protocol.Message) protocol.Message {
 	if !ok {
 		return protocol.Message{OK: true, Found: false, From: n.ID}
 	}
-	return protocol.Message{OK: true, Found: true, Value: e.Value, HLC: e.HLC, From: n.ID}
+	return protocol.Message{OK: true, Found: true, Value: e.Value, HLC: e.HLC, Deleted: e.Deleted, From: n.ID}
 }

@@ -13,6 +13,7 @@ const (
 	TypeReadRequest                 // coordinator → peer
 	TypeDigest                      // anti-entropy: bucket hashes
 	TypeSync                        // anti-entropy: entries for differing buckets
+	TypeDelete                      // client → node: delete (tombstone) the key
 )
 
 // Consistency selects how many replicas a request must touch.
@@ -27,9 +28,10 @@ const (
 
 // KV is one entry carried by anti-entropy messages.
 type KV struct {
-	Key   string
-	Value []byte
-	HLC   hlc.Timestamp
+	Key     string
+	Value   []byte
+	HLC     hlc.Timestamp
+	Deleted bool
 }
 
 // Message is the single envelope for every request and response. Unused
@@ -42,6 +44,7 @@ type Message struct {
 	LSN         uint64
 	OK          bool
 	Found       bool
+	Deleted     bool // the winning entry is a tombstone
 	Err         string
 	From        uint16 // sender node ID
 	Consistency Consistency

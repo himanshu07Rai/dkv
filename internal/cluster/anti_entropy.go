@@ -24,8 +24,8 @@ func bucketOf(key string) int {
 }
 
 // bucketHashes returns numBuckets × 8 bytes: a truncated SHA-256 over the
-// sorted (key, HLC, value) tuples in each bucket. Equal hashes mean the nodes
-// agree on every key in that bucket.
+// sorted (key, HLC, value, deleted) tuples in each bucket. Equal hashes mean
+// the nodes agree on every key in that bucket.
 func bucketHashes(entries map[string]store.Entry) []byte {
 	buckets := make([][]string, numBuckets)
 	for k := range entries {
@@ -46,6 +46,11 @@ func bucketHashes(entries map[string]store.Entry) []byte {
 			h.Write(hb[:])
 			vh := sha256.Sum256(e.Value)
 			h.Write(vh[:])
+			if e.Deleted {
+				h.Write([]byte{1})
+			} else {
+				h.Write([]byte{0})
+			}
 		}
 		sum := h.Sum(nil)
 		out = append(out, sum[:8]...)
@@ -95,7 +100,7 @@ func (n *Node) SyncPeer(p Peer) error {
 	var kvs []protocol.KV
 	for k, e := range local {
 		if diff[bucketOf(k)] {
-			kvs = append(kvs, protocol.KV{Key: k, Value: e.Value, HLC: e.HLC})
+			kvs = append(kvs, protocol.KV{Key: k, Value: e.Value, HLC: e.HLC, Deleted: e.Deleted})
 		}
 	}
 	sync := protocol.Message{Type: protocol.TypeSync, From: n.ID, Buckets: resp.Buckets, KVs: kvs}
@@ -108,8 +113,14 @@ func (n *Node) SyncPeer(p Peer) error {
 	}
 	for _, kv := range resp.KVs {
 		n.clock.Observe(kv.HLC)
-		if _, _, err := n.store.Apply(kv.HLC, kv.Key, kv.Value); err != nil {
-			return err
+		if kv.Deleted {
+			if _, _, err := n.store.ApplyTombstone(kv.HLC, kv.Key); err != nil {
+				return err
+			}
+		} else {
+			if _, _, err := n.store.Apply(kv.HLC, kv.Key, kv.Value); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -137,7 +148,13 @@ func (n *Node) handleSync(m protocol.Message) protocol.Message {
 	}
 	for _, kv := range m.KVs {
 		n.clock.Observe(kv.HLC)
-		if _, _, err := n.store.Apply(kv.HLC, kv.Key, kv.Value); err != nil {
+		var err error
+		if kv.Deleted {
+			_, _, err = n.store.ApplyTombstone(kv.HLC, kv.Key)
+		} else {
+			_, _, err = n.store.Apply(kv.HLC, kv.Key, kv.Value)
+		}
+		if err != nil {
 			return protocol.Message{OK: false, Err: err.Error(), From: n.ID}
 		}
 		diff[bucketOf(kv.Key)] = true
@@ -148,7 +165,7 @@ func (n *Node) handleSync(m protocol.Message) protocol.Message {
 	var kvs []protocol.KV
 	for k, e := range local {
 		if diff[bucketOf(k)] {
-			kvs = append(kvs, protocol.KV{Key: k, Value: e.Value, HLC: e.HLC})
+			kvs = append(kvs, protocol.KV{Key: k, Value: e.Value, HLC: e.HLC, Deleted: e.Deleted})
 		}
 	}
 	return protocol.Message{OK: true, From: n.ID, KVs: kvs}

@@ -1,4 +1,8 @@
-// kvctl talks to one node: kvctl -addr host:port put foo bar | get foo
+// kvctl talks to one node:
+//
+//	kvctl [-addr host:port] [-consistency one|quorum|all] put <key> <value>
+//	kvctl [-addr host:port] [-consistency one|quorum|all] get <key>
+//	kvctl [-addr host:port] [-consistency one|quorum|all] delete <key>
 package main
 
 import (
@@ -34,6 +38,11 @@ func main() {
 			usage()
 		}
 		m = protocol.Message{Type: protocol.TypeGet, Key: flag.Arg(1), Consistency: level}
+	case "delete":
+		if flag.NArg() != 2 {
+			usage()
+		}
+		m = protocol.Message{Type: protocol.TypeDelete, Key: flag.Arg(1), Consistency: level}
 	default:
 		usage()
 	}
@@ -47,7 +56,7 @@ func main() {
 		os.Exit(1)
 	}
 	if m.Type == protocol.TypeGet {
-		if !resp.Found {
+		if !resp.Found || resp.Deleted {
 			fmt.Println("(not found)")
 			return
 		}
@@ -71,6 +80,6 @@ func parseConsistency(s string) (protocol.Consistency, error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: kvctl -addr host:port [-consistency one|quorum|all] put <key> <value> | get <key>")
+	fmt.Fprintln(os.Stderr, "usage: kvctl [-addr host:port] [-consistency one|quorum|all] put <key> <value> | get <key> | delete <key>")
 	os.Exit(2)
 }

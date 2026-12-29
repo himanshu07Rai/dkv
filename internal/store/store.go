@@ -12,9 +12,12 @@ import (
 )
 
 // Entry is a value and the HLC timestamp of the write that produced it.
+// Deleted marks a tombstone: the key was deleted at this HLC and must not be
+// resurrected by any older write.
 type Entry struct {
-	Value []byte
-	HLC   hlc.Timestamp
+	Value   []byte
+	HLC     hlc.Timestamp
+	Deleted bool
 }
 
 // Store keeps every key in memory. One mutex protects both the map and the
@@ -54,7 +57,7 @@ func Open(dir string, clock *hlc.Clock) (*Store, error) {
 		if r.LSN <= after {
 			continue
 		}
-		s.applyLWW(r.Key, r.Value, r.HLC)
+		s.applyLWW(r.Key, r.Value, r.HLC, r.Deleted)
 	}
 	return s, nil
 }
@@ -63,16 +66,32 @@ func Open(dir string, clock *hlc.Clock) (*Store, error) {
 // WAL record is fsynced before the value becomes visible. applied is false
 // when an equal or newer entry already exists.
 func (s *Store) Apply(ts hlc.Timestamp, key string, value []byte) (lsn uint64, applied bool, err error) {
+	return s.apply(ts, key, value, false)
+}
+
+// ApplyTombstone durably stores a delete marker at ts under the same LWW rule.
+func (s *Store) ApplyTombstone(ts hlc.Timestamp, key string) (lsn uint64, applied bool, err error) {
+	return s.apply(ts, key, nil, true)
+}
+
+// Delete writes a tombstone with a fresh local timestamp.
+func (s *Store) Delete(key string) (lsn uint64, ts hlc.Timestamp, err error) {
+	ts = s.clock.Now()
+	lsn, _, err = s.apply(ts, key, nil, true)
+	return lsn, ts, err
+}
+
+func (s *Store) apply(ts hlc.Timestamp, key string, value []byte, deleted bool) (lsn uint64, applied bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, ok := s.data[key]; ok && !cur.HLC.Less(ts) {
 		return 0, false, nil
 	}
-	lsn, err = s.wal.Append(key, value, ts)
+	lsn, err = s.wal.AppendRecord(key, value, ts, deleted)
 	if err != nil {
 		return 0, false, err
 	}
-	s.data[key] = Entry{Value: append([]byte(nil), value...), HLC: ts}
+	s.data[key] = Entry{Value: append([]byte(nil), value...), HLC: ts, Deleted: deleted}
 	return lsn, true, nil
 }
 
@@ -127,9 +146,9 @@ func (s *Store) Entries() map[string]Entry {
 	return out
 }
 
-func (s *Store) applyLWW(key string, value []byte, ts hlc.Timestamp) {
+func (s *Store) applyLWW(key string, value []byte, ts hlc.Timestamp, deleted bool) {
 	if cur, ok := s.data[key]; ok && !cur.HLC.Less(ts) {
 		return
 	}
-	s.data[key] = Entry{Value: append([]byte(nil), value...), HLC: ts}
+	s.data[key] = Entry{Value: append([]byte(nil), value...), HLC: ts, Deleted: deleted}
 }
