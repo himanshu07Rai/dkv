@@ -84,6 +84,18 @@ func (n *Node) Close() error {
 // CreateSnapshot takes a snapshot through the node's store.
 func (n *Node) CreateSnapshot() error { return n.store.CreateSnapshot() }
 
+// quorumSize maps a consistency level to the number of nodes a request touches.
+func quorumSize(c protocol.Consistency, n int) int {
+	switch c {
+	case protocol.ConsistencyOne:
+		return 1
+	case protocol.ConsistencyAll:
+		return n
+	default:
+		return n/2 + 1
+	}
+}
+
 // Handle dispatches one message and returns the response.
 func (n *Node) Handle(m protocol.Message) protocol.Message {
 	switch m.Type {
@@ -104,9 +116,14 @@ func (n *Node) Handle(m protocol.Message) protocol.Message {
 	}
 }
 
-// Put sends a client write to this node and waits for quorum.
+// Put sends a client write to this node and waits for the default quorum.
 func (n *Node) Put(key string, value []byte) error {
-	resp := n.Handle(protocol.Message{Type: protocol.TypePut, Key: key, Value: value})
+	return n.PutLevel(key, value, protocol.ConsistencyDefault)
+}
+
+// PutLevel sends a client write with an explicit consistency level.
+func (n *Node) PutLevel(key string, value []byte, c protocol.Consistency) error {
+	resp := n.Handle(protocol.Message{Type: protocol.TypePut, Key: key, Value: value, Consistency: c})
 	if !resp.OK {
 		if resp.Err == ErrQuorum.Error() {
 			return ErrQuorum
@@ -116,9 +133,14 @@ func (n *Node) Put(key string, value []byte) error {
 	return nil
 }
 
-// Get sends a client read to this node.
+// Get sends a client read to this node with the default quorum.
 func (n *Node) Get(key string) ([]byte, bool, error) {
-	resp := n.Handle(protocol.Message{Type: protocol.TypeGet, Key: key})
+	return n.GetLevel(key, protocol.ConsistencyDefault)
+}
+
+// GetLevel sends a client read with an explicit consistency level.
+func (n *Node) GetLevel(key string, c protocol.Consistency) ([]byte, bool, error) {
+	resp := n.Handle(protocol.Message{Type: protocol.TypeGet, Key: key, Consistency: c})
 	if !resp.OK {
 		if resp.Err == ErrQuorum.Error() {
 			return nil, false, ErrQuorum
@@ -135,17 +157,17 @@ func (n *Node) handlePut(m protocol.Message) protocol.Message {
 		return protocol.Message{OK: false, Err: err.Error(), From: n.ID}
 	}
 	rep := protocol.Message{Type: protocol.TypeReplicate, Key: m.Key, Value: m.Value, HLC: ts, LSN: lsn, From: n.ID}
-	if !n.replicate(rep) {
+	if !n.replicate(rep, quorumSize(m.Consistency, n.N)) {
 		return protocol.Message{OK: false, Err: ErrQuorum.Error(), HLC: ts, LSN: lsn, From: n.ID}
 	}
 	return protocol.Message{OK: true, HLC: ts, LSN: lsn, From: n.ID}
 }
 
 // replicate sends m to every peer in parallel and reports whether self plus
-// peer ACKs reach W.
-func (n *Node) replicate(m protocol.Message) bool {
+// peer ACKs reach w.
+func (n *Node) replicate(m protocol.Message, w int) bool {
 	acks := 1 // self already applied the write
-	if acks >= n.W {
+	if acks >= w {
 		return true
 	}
 	results := make(chan bool, len(n.peers))
@@ -158,7 +180,7 @@ func (n *Node) replicate(m protocol.Message) bool {
 	for i := 0; i < len(n.peers); i++ {
 		if <-results {
 			acks++
-			if acks >= n.W {
+			if acks >= w {
 				return true
 			}
 		}
@@ -177,6 +199,13 @@ func (n *Node) handleGet(m protocol.Message) protocol.Message {
 	bestFound := ok
 	best := local
 	responses := 1 // local answer counts toward R
+	r := quorumSize(m.Consistency, n.N)
+	if r <= 1 {
+		if !bestFound {
+			return protocol.Message{OK: true, Found: false, From: n.ID}
+		}
+		return protocol.Message{OK: true, Found: true, Value: best.Value, HLC: best.HLC, From: n.ID}
+	}
 	ch := make(chan peerRead, len(n.peers))
 	for _, p := range n.peers {
 		go func(addr string) {
@@ -197,11 +226,11 @@ func (n *Node) handleGet(m protocol.Message) protocol.Message {
 				best = pr.entry
 			}
 		}
-		if responses >= n.R {
+		if responses >= r {
 			break
 		}
 	}
-	if responses < n.R {
+	if responses < r {
 		return protocol.Message{OK: false, Err: ErrQuorum.Error(), From: n.ID}
 	}
 	if !bestFound {

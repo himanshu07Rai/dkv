@@ -12,9 +12,15 @@ import (
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:7001", "node address")
+	consistency := flag.String("consistency", "quorum", "one|quorum|all")
 	flag.Parse()
 	if flag.NArg() < 1 {
 		usage()
+	}
+	level, err := parseConsistency(*consistency)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(2)
 	}
 	var m protocol.Message
 	switch flag.Arg(0) {
@@ -22,12 +28,12 @@ func main() {
 		if flag.NArg() != 3 {
 			usage()
 		}
-		m = protocol.Message{Type: protocol.TypePut, Key: flag.Arg(1), Value: []byte(flag.Arg(2))}
+		m = protocol.Message{Type: protocol.TypePut, Key: flag.Arg(1), Value: []byte(flag.Arg(2)), Consistency: level}
 	case "get":
 		if flag.NArg() != 2 {
 			usage()
 		}
-		m = protocol.Message{Type: protocol.TypeGet, Key: flag.Arg(1)}
+		m = protocol.Message{Type: protocol.TypeGet, Key: flag.Arg(1), Consistency: level}
 	default:
 		usage()
 	}
@@ -51,7 +57,20 @@ func main() {
 	fmt.Printf("ok lsn=%d\n", resp.LSN)
 }
 
+func parseConsistency(s string) (protocol.Consistency, error) {
+	switch s {
+	case "one":
+		return protocol.ConsistencyOne, nil
+	case "quorum":
+		return protocol.ConsistencyQuorum, nil
+	case "all":
+		return protocol.ConsistencyAll, nil
+	default:
+		return 0, fmt.Errorf("unknown consistency %q (use one|quorum|all)", s)
+	}
+}
+
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: kvctl -addr host:port put <key> <value> | get <key>")
+	fmt.Fprintln(os.Stderr, "usage: kvctl -addr host:port [-consistency one|quorum|all] put <key> <value> | get <key>")
 	os.Exit(2)
 }
